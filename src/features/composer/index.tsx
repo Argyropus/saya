@@ -104,11 +104,13 @@ export const Composer = memo(function Composer({
   roomId,
   stores,
   windows,
+  onSendStarted,
 }: {
   http: HttpClient;
   roomId: string;
   stores?: ClientStores;
   windows?: ContextWindows;
+  onSendStarted?: () => void;
 }) {
   const state = useRef(new ComposerState()).current;
   const ime = useRef(new ImeEnterGuard()).current;
@@ -336,6 +338,7 @@ export const Composer = memo(function Composer({
       });
     };
     setStatus({ kind: "posting" });
+    onSendStarted?.();
     try {
       const outcome = await http.request({
         path: "/send",
@@ -433,6 +436,7 @@ export const Composer = memo(function Composer({
     postAbort.current = controller;
     activeOperation.current = controller;
     setStatus({ kind: "posting" });
+    onSendStarted?.();
     try {
       const outcome = await http.upload({
         room: roomId,

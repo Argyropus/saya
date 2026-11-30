@@ -43,6 +43,8 @@ export interface ThreadPaneProps {
   /** The room the route names, as the wire string. */
   roomId: string;
   className?: string | undefined;
+  /** A new local send explicitly returns this room to the newest messages. */
+  sendToEnd?: { roomId: string } | null;
   /** The 0.15.0 per-message reads: 수정 기록 and 파일 받기. Absent, rows offer neither. */
   http?: (RevisionsTransport & FileTransport) | undefined;
 }
@@ -240,6 +242,7 @@ export function ThreadPane({
   roomId,
   className,
   http,
+  sendToEnd,
 }: ThreadPaneProps) {
   const thread = useSlice(stores, `thread.${roomId}`);
   const window = useWindow(windows, roomId);
@@ -259,6 +262,7 @@ export function ThreadPane({
 
   const wall = useRef<HTMLElement>(null);
   const scroll = useRef<ThreadScroll | null>(null);
+  const handledSend = useRef<typeof sendToEnd>(null);
   // Every piece of navigation state is held with its room, like revisions.
   const [jump, setJump] = useState<{ roomId: string; replyId: string } | null>(
     null,
@@ -386,6 +390,24 @@ export function ThreadPane({
     setOrigin(null);
     scroll.current?.glideToEnd();
   };
+  // Apply once per explicit send, not once per incoming message or layout.
+  // If the room is still empty, wait for its scroll owner to mount.
+  useLayoutEffect(() => {
+    if (
+      !sendToEnd ||
+      sendToEnd.roomId !== roomId ||
+      handledSend.current === sendToEnd ||
+      view.order.length === 0 ||
+      !scroll.current
+    )
+      return;
+    handledSend.current = sendToEnd;
+    setJump(null);
+    setOrigin(null);
+    setAway(null);
+    scroll.current.followEnd();
+  }, [roomId, sendToEnd, view.order.length]);
+
   const goBack = () => {
     setJump(null);
     if (back) scroll.current?.reveal(back);

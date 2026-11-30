@@ -37,7 +37,7 @@ interface ScrollSource {
 /** The ONLY correction owner. TanStack measures; native and TanStack anchoring are off. */
 export class ThreadScroll {
   anchor: ReadingAnchor | null = null;
-  /** Following the tail is armed by a user scroll only, never by this owner. */
+  /** Following the tail is armed by a user scroll or an explicit local send. */
   mode: "follow-tail" | "reading-anchor" = "reading-anchor";
   generation = 0;
   /** The one-time landing on the newest row when a room opens. */
@@ -142,6 +142,23 @@ export class ThreadScroll {
     this.gliding = true;
     this.wall.scrollTo({ top, behavior: "smooth" });
   }
+  /** An explicit send is a navigation intent, not a synthetic scroll event.
+   * Arm follow-tail before readback so the eventual row and its measurements
+   * remain visible. A later manual scroll can still leave the tail. */
+  followEnd() {
+    this.generation++;
+    this.pending = null;
+    this.landing = false;
+    this.gliding = false;
+    this.userScrolling = false;
+    this.mode = "follow-tail";
+    this.anchor = null;
+    this.neighbors = [];
+    cancelAnimationFrame(this.frame);
+    this.frame = 0;
+    this.request();
+  }
+
   private scroll = () => {
     // The browser can coalesce or repeat scroll notifications, so a correction
     // is recognised by the offset this owner last wrote, not by one pending
@@ -174,7 +191,7 @@ export class ThreadScroll {
     const atTail =
       this.wall.scrollHeight - this.wall.clientHeight - this.wall.scrollTop <=
       48;
-    // Only the user's own scroll arms follow-tail; a programmatic scroll,
+    // A user's own scroll can arm follow-tail; an incidental programmatic scroll,
     // including this owner's corrections, never turns it back on. The glide
     // to the end is the reader's own request, made through the button.
     this.mode =

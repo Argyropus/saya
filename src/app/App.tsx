@@ -224,6 +224,8 @@ function RoomOutlet({
 }) {
   const snapshot = useSlice(stores, `room.${roomId}`);
   const subtitle = roomSubtitle(snapshot?.room);
+  const [sendToEnd, setSendToEnd] = useState<{ roomId: string } | null>(null);
+  const onSendStarted = useCallback(() => setSendToEnd({ roomId }), [roomId]);
   // The side panel stays open across rooms, as a messenger's info pane does;
   // what it shows is keyed by the room inside it.
   const [info, setInfo] = useState(false);
@@ -284,12 +286,14 @@ function RoomOutlet({
             windows={windows}
             roomId={roomId}
             http={http}
+            sendToEnd={sendToEnd}
           />
           <Composer
             http={http}
             roomId={roomId}
             stores={stores}
             windows={windows}
+            onSendStarted={onSendStarted}
           />
         </div>
         {info ? (
