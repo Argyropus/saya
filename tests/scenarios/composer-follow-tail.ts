@@ -77,9 +77,68 @@ export const scenario: Scenario = {
       });
       const observed = await auditThread(page);
       assert.ok(observed.remaining <= 1, "Readback must stay at tail");
-      log("local-send-follows-tail", { width, away, after, observed });
+      // Mimic focus/layout-driven movement (no wheel, touch, or key intent).
+      // It must not turn follow-tail into a reading anchor.
+      await wall.evaluate((element) => {
+        element.scrollTop = Math.max(0, element.scrollTop - 100);
+      });
+      const atBottom = () =>
+        page.waitForFunction(() => {
+          const el = document.querySelector<HTMLElement>(
+            '[data-ui="thread-wall"]',
+          );
+          return (
+            el &&
+            el.dataset.scrollMode === "follow-tail" &&
+            el.scrollHeight - el.clientHeight - el.scrollTop <= 1
+          );
+        });
+      await atBottom();
+
+      const reply = {
+        ...message,
+        id: (BigInt(message.id) + 1n).toString(),
+        fromMe: false,
+        text: "synthetic incoming reply",
+      };
+      rows.push(reply);
+      bridge.emit("message", { ok: true, message: reply });
+      await wall.locator(`[data-message-id="${reply.id}"]`).waitFor();
+      await atBottom();
+      const received = await auditThread(page);
+      assert.ok(received.remaining <= 1, "Incoming reply must stay visible");
+
+      const readOlder = await restoredBarrier(page, {
+        mode: "reading-anchor",
+        minGeneration: received.generation + 1,
+      });
+      const nextBox = await wall.boundingBox();
+      assert.ok(nextBox);
+      await page.mouse.move(
+        nextBox.x + nextBox.width / 2,
+        nextBox.y + nextBox.height / 2,
+      );
+      await page.mouse.wheel(0, -900);
+      await readOlder();
+      const older = await auditThread(page);
+      const nextReply = {
+        ...reply,
+        id: (BigInt(reply.id) + 1n).toString(),
+      };
+      rows.push(nextReply);
+      const kept = await restoredBarrier(page, {
+        mode: "reading-anchor",
+        records: older.records + 1,
+      });
+      bridge.emit("message", { ok: true, message: nextReply });
+      await kept();
+      const stayed = await auditThread(page);
+      assert.ok(stayed.remaining > 48, "Manual reading must not jump down");
+      log("local-send-follows-tail", {
+        width, away, after, observed, received, older, stayed,
+      });
       // Reset the fixture for the second viewport.
-      rows.pop();
+      rows.splice(-3);
     }
   },
 };

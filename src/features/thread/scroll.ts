@@ -47,9 +47,8 @@ export class ThreadScroll {
   private settledFrame = 0;
   /** The offset this owner last wrote; a scroll back to it is its own. */
   private ownTop: number | null = null;
-  /** The last scroll offset this owner knows the wall was placed at. */
-  private seenTop = 0;
   private userScrolling = false;
+  private intentTimer: ReturnType<typeof setTimeout> | undefined;
   /** A smooth glide this owner started toward the end; it is not corrected mid-flight. */
   private gliding = false;
   /** A row asked to be shown, placed once the settled window has indexed it. */
@@ -75,13 +74,28 @@ export class ThreadScroll {
 
   private intent = () => {
     this.generation++;
-    this.userScrolling = true;
+    this.markUserScroll();
     this.gliding = false;
     this.pending = null;
     cancelAnimationFrame(this.frame);
     cancelAnimationFrame(this.settledFrame);
     this.frame = 0;
   };
+  private markUserScroll() {
+    this.userScrolling = true;
+    clearTimeout(this.intentTimer);
+    // A wheel/key at a boundary may never produce scroll or scrollend.
+    // Do not let that stale intent misclassify a later layout correction.
+    this.intentTimer = setTimeout(() => {
+      this.userScrolling = false;
+    }, 250);
+  }
+
+  private clearUserScroll() {
+    clearTimeout(this.intentTimer);
+    this.userScrolling = false;
+  }
+
   private pointer = (event: PointerEvent) => {
     // Scrollbar dragging is a user scroll; selecting message text is not.
     if (event.target === this.wall) this.intent();
@@ -102,9 +116,10 @@ export class ThreadScroll {
     }
   };
   private scrollEnd = () => {
-    this.userScrolling = false;
+    this.clearUserScroll();
     if (this.gliding) {
       this.gliding = false;
+      this.mode = "follow-tail";
       this.request();
     }
   };
@@ -117,6 +132,7 @@ export class ThreadScroll {
   reveal(anchor: ReadingAnchor) {
     this.generation++;
     this.gliding = false;
+    this.clearUserScroll();
     this.landing = false;
     this.mode = "reading-anchor";
     this.pending = anchor;
@@ -138,7 +154,12 @@ export class ThreadScroll {
     cancelAnimationFrame(this.frame);
     this.frame = 0;
     const top = this.wall.scrollHeight - this.wall.clientHeight;
-    if (Math.abs(this.wall.scrollTop - top) < 1) return;
+    if (Math.abs(this.wall.scrollTop - top) < 1) {
+      this.followEnd();
+      return;
+    }
+    this.clearUserScroll();
+    this.mode = "follow-tail";
     this.gliding = true;
     this.wall.scrollTo({ top, behavior: "smooth" });
   }
@@ -150,7 +171,7 @@ export class ThreadScroll {
     this.pending = null;
     this.landing = false;
     this.gliding = false;
-    this.userScrolling = false;
+    this.clearUserScroll();
     this.mode = "follow-tail";
     this.anchor = null;
     this.neighbors = [];
@@ -168,36 +189,23 @@ export class ThreadScroll {
       this.ownTop !== null &&
       Math.abs(this.wall.scrollTop - this.ownTop) < 1
     ) {
-      this.seenTop = this.wall.scrollTop;
       return;
     }
-    const maximum = this.wall.scrollHeight - this.wall.clientHeight;
-    // A shorter viewport or a shorter list pushes the wall back to its end:
-    // that is the browser clamping, not a reader choosing a new position, so
-    // the anchor still decides where this wall belongs.
-    if (
-      !this.userScrolling &&
-      this.wall.scrollTop < this.seenTop &&
-      this.wall.scrollTop >= maximum - 1
-    ) {
+    this.ownTop = null;
+    // Layout, focus, browser clamping and virtualizer measurement can all
+    // move scrollTop. None is evidence that the reader chose older messages.
+    // Only actual user intent can switch away from the live tail.
+    if (!this.userScrolling && !this.gliding) {
       this.request();
       return;
     }
-    this.seenTop = this.wall.scrollTop;
-    this.ownTop = null;
-    // Someone other than this owner moved the wall, so the wall is now where
-    // the reader is and the one-time landing on the newest row is over.
+    if (this.gliding) return;
+    this.markUserScroll();
     this.landing = false;
     const atTail =
       this.wall.scrollHeight - this.wall.clientHeight - this.wall.scrollTop <=
       48;
-    // A user's own scroll can arm follow-tail; an incidental programmatic scroll,
-    // including this owner's corrections, never turns it back on. The glide
-    // to the end is the reader's own request, made through the button.
-    this.mode =
-      (this.userScrolling || this.gliding) && atTail
-        ? "follow-tail"
-        : "reading-anchor";
+    this.mode = atTail ? "follow-tail" : "reading-anchor";
     this.capture();
     this.publishMode();
     this.request();
@@ -338,12 +346,10 @@ export class ThreadScroll {
     if (Math.abs(this.wall.scrollTop - target) > 0.5) {
       this.wall.scrollTop = target;
       this.ownTop = this.wall.scrollTop;
-      this.seenTop = this.wall.scrollTop;
       this.request();
       return;
     }
     this.ownTop = this.wall.scrollTop;
-    this.seenTop = this.wall.scrollTop;
     if (!this.anchor || this.landing || this.mode === "follow-tail") {
       this.capture();
     } // While an order is still being indexed, rows whose record already left the
@@ -368,6 +374,7 @@ export class ThreadScroll {
 
   dispose() {
     this.disposed = true;
+    this.clearUserScroll();
     cancelAnimationFrame(this.frame);
     cancelAnimationFrame(this.settledFrame);
     this.wall.removeEventListener("wheel", this.intent);
