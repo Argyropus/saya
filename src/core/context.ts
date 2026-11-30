@@ -39,7 +39,7 @@ export type ContextFailure =
   /** An answer arrived that is not the contract's. */
   | { kind: "protocol" };
 
-export type LoadReason = "open" | "widen" | "retry";
+export type LoadReason = "open" | "widen" | "retry" | "readback";
 
 export type WindowSnapshot = {
   /** The newest-N limit this room currently asks for. */
@@ -113,6 +113,12 @@ export class ContextWindows {
     else this.retry(roomId);
   }
 
+  /** A short, quiet readback never opens the desktop room or interrupts another read. */
+  refreshAfterSend(roomId: string): void {
+    const window = this.getSnapshot(roomId);
+    if (window.loading === null) this.load(roomId, window.limit, "readback");
+  }
+
   closeAll(): void {
     for (const roomId of this.requests.keys()) this.close(roomId);
   }
@@ -155,40 +161,52 @@ export class ContextWindows {
     // Superseded by a newer request for this room, or aborted: the answer is nobody's.
     const live = () =>
       request.generation === generation && !controller.signal.aborted;
+    const quiet = reason === "readback";
+    const previousFailure = this.getSnapshot(roomId).failure;
+    const finishQuiet = () =>
+      this.store.publish(roomId, {
+        ...this.getSnapshot(roomId),
+        loading: null,
+        failure: previousFailure,
+      });
     this.store.publish(roomId, {
       ...this.getSnapshot(roomId),
       limit,
       loading: reason,
-      failure: null,
+      failure: quiet ? previousFailure : null,
     });
     this.http
       .request({
         path: "/context",
         signal: controller.signal,
         generationKey: `context:${roomId}`,
-        // `open=true` always: a room whose key is not in memory answers 503
-        // otherwise, and there is no way to know in advance which one that is.
-        // The cost is real and stated in DESIGN.md G2 — the core opens the room
-        // in the desktop client, which marks it read there.
+        // Initial/manual reads may open the room to obtain its key. Post-send
+        // probes use only the cached key and never reopen the desktop room.
         query: new URLSearchParams({
           roomId,
-          limit: String(limit),
-          open: "true",
+          limit: String(quiet ? DEFAULT_WINDOW : limit),
+          open: quiet ? "false" : "true",
         }),
       })
       .then(
         (outcome) => {
-          if (!live() || outcome.kind === "discarded") return;
-          if (outcome.kind === "failure")
-            this.settle(roomId, { kind: "bridge", outcome });
-          else this.apply(roomId, outcome.data);
+          if (!live()) return;
+          if (outcome.kind === "discarded") {
+            if (!quiet) return;
+            finishQuiet();
+          } else if (outcome.kind === "failure") {
+            if (quiet) finishQuiet();
+            else this.settle(roomId, { kind: "bridge", outcome });
+          } else this.apply(roomId, outcome.data);
           if (live() && this.refreshes.delete(roomId)) this.retry(roomId);
         },
         (error: unknown) => {
           if (!live()) return;
-          this.settle(roomId, {
-            kind: error instanceof HttpProtocolError ? "protocol" : "network",
-          });
+          if (quiet) finishQuiet();
+          else
+            this.settle(roomId, {
+              kind: error instanceof HttpProtocolError ? "protocol" : "network",
+            });
           if (live() && this.refreshes.delete(roomId)) this.retry(roomId);
         },
       );
@@ -281,11 +299,11 @@ export function describeWindow(
           thread.coverage.hasEarlier && thread.coverage.storedLocally > shown,
       }
     : null;
-  const settled =
-    window.settled && window.loading === null && window.failure === null;
+  const loading = window.loading === "readback" ? null : window.loading;
+  const settled = window.settled && loading === null && window.failure === null;
   let edge: WindowEdge = "none";
   if (coverage?.hasEarlier) {
-    if (window.loading !== null) edge = "widening";
+    if (loading !== null) edge = "widening";
     else if (settled)
       edge = window.limit >= WINDOW_CEILING ? "ceiling" : "widen";
   }
@@ -295,8 +313,8 @@ export function describeWindow(
     coverage,
     shown,
     empty: settled && shown === 0,
-    loading: window.loading,
-    stale: window.loading !== null && (shown > 0 || coverage !== null),
+    loading,
+    stale: loading !== null && (shown > 0 || coverage !== null),
     failure: window.failure,
     edge,
     limit: window.limit,
