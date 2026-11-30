@@ -193,8 +193,7 @@ export const Composer = memo(function Composer({
             .length === 1
         )
           return;
-        if (windows.getSnapshot(roomId).loading === null)
-          windows.refresh(roomId);
+        windows.refreshAfterSend(roomId);
       }, delay),
     );
   }
@@ -490,6 +489,12 @@ export const Composer = memo(function Composer({
 
   return (
     <form className={styles.composer} data-ui="composer" onSubmit={submit}>
+      {status.kind === "previewing" && draft.text ? (
+        <div className={styles.localSend} data-ui="composer-pending-preview">
+          <p className={styles.localBubble}>{draft.text}</p>
+          <span className={styles.localMeta}>전송 준비 중</span>
+        </div>
+      ) : null}
       {pending.some((item) => item.roomId === roomId) ? (
         <div className={styles.localSends}>
           {pending
