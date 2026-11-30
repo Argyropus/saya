@@ -91,3 +91,18 @@ test("closing a session aborts its initial read and forgets queued live refills"
     settled: false,
   });
 });
+
+test("post-send reads do not open the desktop room or overlap other reads", () => {
+  const { windows, pending } = setup();
+  windows.open(FIRST_ROOM_ID);
+  windows.refreshAfterSend(FIRST_ROOM_ID);
+  expect(pending).toHaveLength(1);
+  windows.close(FIRST_ROOM_ID);
+  windows.refreshAfterSend(FIRST_ROOM_ID);
+  windows.refreshAfterSend(FIRST_ROOM_ID);
+  expect(pending).toHaveLength(2);
+  expect(pending[1]?.request.query?.get("open")).toBe("false");
+  expect(pending[1]?.request.query?.get("limit")).toBe("40");
+  expect(windows.getSnapshot(FIRST_ROOM_ID).loading).toBe("readback");
+  windows.closeAll();
+});
