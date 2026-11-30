@@ -285,7 +285,12 @@ function RoomOutlet({
             roomId={roomId}
             http={http}
           />
-          <Composer http={http} roomId={roomId} />
+          <Composer
+            http={http}
+            roomId={roomId}
+            stores={stores}
+            windows={windows}
+          />
         </div>
         {info ? (
           <AttachmentsPanel

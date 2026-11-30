@@ -9,10 +9,17 @@ import {
   useState,
 } from "react";
 import type { components } from "../../contract/decoded";
+import type { ContextWindows } from "../../core/context";
+import type { ClientStores } from "../../core/stores";
 import { type HttpClient, HttpProtocolError } from "../../transport/http";
 import { AttachButton, pasteImage, StagedFile } from "../attach";
 import { useCoreUploadLimit } from "../attach/core";
 import styles from "./Composer.module.css";
+import {
+  type LocalSend,
+  matchingRows,
+  reconcileLocalSends,
+} from "./feedback";
 import { ComposerState, type ConsentFingerprint, ImeEnterGuard } from "./state";
 
 type SendResult = components["schemas"]["SendResult"];
@@ -95,9 +102,13 @@ function sendBody(fingerprint: ConsentFingerprint, dryRun: boolean) {
 export const Composer = memo(function Composer({
   http,
   roomId,
+  stores,
+  windows,
 }: {
   http: HttpClient;
   roomId: string;
+  stores?: ClientStores;
+  windows?: ContextWindows;
 }) {
   const state = useRef(new ComposerState()).current;
   const ime = useRef(new ImeEnterGuard()).current;
@@ -106,6 +117,10 @@ export const Composer = memo(function Composer({
   const previewAbort = useRef<AbortController | null>(null);
   const postAbort = useRef<AbortController | null>(null);
   const activeOperation = useRef<AbortController | null>(null);
+  const textPost = useRef<AbortController | null>(null);
+  const nextAttempt = useRef(0);
+  const [pending, setPending] = useState<readonly LocalSend[]>([]);
+  const refreshTimers = useRef<number[]>([]);
   const [_revision, setRevision] = useState(0);
   const [status, setStatus] = useState<Status>({ kind: "idle" });
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
@@ -143,6 +158,46 @@ export const Composer = memo(function Composer({
     },
     [],
   );
+
+  // Context and SSE share the reconciled thread. Local rows are never inserted
+  // into the canonical store, cursor or history.
+  useEffect(() => {
+    if (!stores) return;
+    const key = `thread.${roomId}` as const;
+    const reconcile = () => {
+      const thread = stores.getSnapshot(key);
+      setPending((current) => reconcileLocalSends(current, roomId, thread));
+    };
+    reconcile();
+    return stores.subscribe(key, reconcile);
+  }, [stores, roomId, pending]);
+
+  useEffect(
+    () => () => {
+      for (const timer of refreshTimers.current) window.clearTimeout(timer);
+      refreshTimers.current = [];
+    },
+    [roomId],
+  );
+
+  function refreshAfterSend(attempt?: LocalSend) {
+    if (!windows || activeRoomId.current !== roomId) return;
+    for (const timer of refreshTimers.current) window.clearTimeout(timer);
+    refreshTimers.current = [0, 400, 1200, 3000].map((delay) =>
+      window.setTimeout(() => {
+        if (activeRoomId.current !== roomId) return;
+        if (
+          attempt &&
+          stores &&
+          matchingRows(attempt, stores.getSnapshot(`thread.${roomId}`))
+            .length === 1
+        )
+          return;
+        if (windows.getSnapshot(roomId).loading === null)
+          windows.refresh(roomId);
+      }, delay),
+    );
+  }
 
   useLayoutEffect(() => {
     const input = inputRef.current;
@@ -249,14 +304,30 @@ export const Composer = memo(function Composer({
 
   /** The real send, for a fingerprint the dry run just granted consent to. */
   async function post(fingerprint: ConsentFingerprint) {
+    if (textPost.current) return;
     if (!state.hasConsent(fingerprint)) {
       setConfirmation(null);
       setStatus({ kind: "idle" });
       return;
     }
     const controller = new AbortController();
+    textPost.current = controller;
     postAbort.current = controller;
     activeOperation.current = controller;
+    const attempt: LocalSend = {
+      id: ++nextAttempt.current,
+      roomId,
+      text: fingerprint.text,
+      baseline: stores?.getSnapshot(`thread.${roomId}`).order.at(-1) ?? null,
+      status: "posting",
+    };
+    if (stores) setPending((current) => [...current.slice(-11), attempt]);
+    const mark = (status: LocalSend["status"]) =>
+      setPending((current) =>
+        current.map((item) =>
+          item.id === attempt.id ? { ...item, status } : item,
+        ),
+      );
     setStatus({ kind: "posting" });
     try {
       const outcome = await http.request({
@@ -266,8 +337,28 @@ export const Composer = memo(function Composer({
         body: sendBody(fingerprint, false),
       });
       const draftStillMatches = state.hasConsent(fingerprint);
-      if (activeRoomId.current !== roomId || outcome.kind === "discarded")
+      if (outcome.kind === "discarded") {
+        mark("unknown");
         return;
+      }
+      if (outcome.kind === "failure") {
+        mark(
+          outcome.error.code !== "SEND_FAILED" &&
+            [400, 401, 403, 404, 409, 429].includes(outcome.status)
+            ? "rejected"
+            : "unknown",
+        );
+      } else if (
+        outcome.data.submitted &&
+        !outcome.data.dryRun &&
+        outcome.data.roomId === roomId
+      ) {
+        mark("submitted");
+        refreshAfterSend(attempt);
+      } else {
+        mark("unknown");
+      }
+      if (activeRoomId.current !== roomId) return;
       // A write's outcome is always drawn in its room; only a newer
       // composition's consent is left alone.
       if (!superseded(controller)) {
@@ -278,7 +369,11 @@ export const Composer = memo(function Composer({
         setStatus({ kind: "error", message: COPY.refused(outcome.error.code) });
         return;
       }
-      if (!outcome.data.submitted || outcome.data.dryRun) {
+      if (
+        !outcome.data.submitted ||
+        outcome.data.dryRun ||
+        outcome.data.roomId !== roomId
+      ) {
         setStatus({ kind: "error", message: COPY.protocol });
         return;
       }
@@ -286,6 +381,7 @@ export const Composer = memo(function Composer({
       setRevision((value) => value + 1);
       setStatus({ kind: "submitted" });
     } catch (error) {
+      mark("unknown");
       if (controller.signal.aborted || activeRoomId.current !== roomId) return;
       if (!superseded(controller)) {
         state.revokeConsent();
@@ -296,6 +392,8 @@ export const Composer = memo(function Composer({
         message:
           error instanceof HttpProtocolError ? COPY.protocol : COPY.network,
       });
+    } finally {
+      if (textPost.current === controller) textPost.current = null;
     }
   }
 
@@ -335,6 +433,7 @@ export const Composer = memo(function Composer({
         return;
       }
       setStaged(null);
+      if (outcome.data.submitted) refreshAfterSend();
       setStatus(
         outcome.data.submitted
           ? { kind: "fileSubmitted" }
@@ -370,6 +469,42 @@ export const Composer = memo(function Composer({
 
   return (
     <form className={styles.composer} data-ui="composer" onSubmit={submit}>
+      {pending
+        .filter((item) => item.roomId === roomId)
+        .map((item) => (
+          <div
+            key={item.id}
+            className={styles.localSend}
+            data-ui="local-send"
+            data-send-state={item.status}
+          >
+            <p className={styles.localBubble}>{item.text}</p>
+            <div className={styles.localMeta}>
+              <span role="status">
+                {item.status === "posting"
+                  ? "전송 중"
+                  : item.status === "submitted"
+                    ? "입력됨 · 대화 확인 대기"
+                    : item.status === "rejected"
+                      ? "전송 거절"
+                      : "전송 여부 미확인 · 대화를 확인하세요"}
+              </span>
+              {item.status !== "posting" ? (
+                <button
+                  type="button"
+                  className={styles.quiet}
+                  onClick={() =>
+                    setPending((current) =>
+                      current.filter((entry) => entry.id !== item.id),
+                    )
+                  }
+                >
+                  닫기
+                </button>
+              ) : null}
+            </div>
+          </div>
+        ))}
       {visibleConfirmation ? (
         <section
           className={styles.confirmation}
