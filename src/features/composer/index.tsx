@@ -95,9 +95,9 @@ function sendBody(fingerprint: ConsentFingerprint, dryRun: boolean) {
 }
 
 /**
- * A tab-local textarea with a dry-run confirmation. It owns neither pending
- * delivery state nor stream state, so incoming updates cannot clear or remount
- * its draft, composition, or selection.
+ * A tab-local textarea with a dry-run confirmation and local send feedback.
+ * Incoming updates never clear or remount its draft, composition, or selection.
+ * Local feedback is not a delivery receipt or a canonical conversation row.
  */
 export const Composer = memo(function Composer({
   http,
@@ -170,7 +170,7 @@ export const Composer = memo(function Composer({
     };
     reconcile();
     return stores.subscribe(key, reconcile);
-  }, [stores, roomId, pending]);
+  }, [stores, roomId]);
 
   useEffect(
     () => () => {
@@ -223,6 +223,7 @@ export const Composer = memo(function Composer({
   };
 
   const preview = async () => {
+    if (textPost.current) return;
     const fingerprint = requestFingerprint(roomId, state);
     if (fingerprint.text === "") {
       setStatus({ kind: "error", message: COPY.empty });
@@ -322,12 +323,19 @@ export const Composer = memo(function Composer({
       status: "posting",
     };
     if (stores) setPending((current) => [...current.slice(-11), attempt]);
-    const mark = (status: LocalSend["status"]) =>
-      setPending((current) =>
-        current.map((item) =>
+    const mark = (status: LocalSend["status"]) => {
+      if (!stores) return;
+      setPending((current) => {
+        const next = current.map((item) =>
           item.id === attempt.id ? { ...item, status } : item,
-        ),
-      );
+        );
+        return reconcileLocalSends(
+          next,
+          roomId,
+          stores.getSnapshot(`thread.${roomId}`),
+        );
+      });
+    };
     setStatus({ kind: "posting" });
     try {
       const outcome = await http.request({
@@ -339,6 +347,11 @@ export const Composer = memo(function Composer({
       const draftStillMatches = state.hasConsent(fingerprint);
       if (outcome.kind === "discarded") {
         mark("unknown");
+        if (activeRoomId.current === roomId) {
+          state.revokeConsent();
+          setConfirmation(null);
+          setStatus({ kind: "error", message: COPY.network });
+        }
         return;
       }
       if (outcome.kind === "failure") {
@@ -366,7 +379,14 @@ export const Composer = memo(function Composer({
         setConfirmation(null);
       }
       if (outcome.kind === "failure") {
-        setStatus({ kind: "error", message: COPY.refused(outcome.error.code) });
+        setStatus({
+          kind: "error",
+          message:
+            outcome.error.code !== "SEND_FAILED" &&
+            [400, 401, 403, 404, 409, 429].includes(outcome.status)
+              ? COPY.refused(outcome.error.code)
+              : COPY.network,
+        });
         return;
       }
       if (
@@ -401,6 +421,7 @@ export const Composer = memo(function Composer({
   async function sendFile() {
     const file = staged;
     if (
+      textPost.current ||
       !file ||
       uploadLimit === null ||
       file.size === 0 ||
@@ -469,42 +490,46 @@ export const Composer = memo(function Composer({
 
   return (
     <form className={styles.composer} data-ui="composer" onSubmit={submit}>
-      {pending
-        .filter((item) => item.roomId === roomId)
-        .map((item) => (
-          <div
-            key={item.id}
-            className={styles.localSend}
-            data-ui="local-send"
-            data-send-state={item.status}
-          >
-            <p className={styles.localBubble}>{item.text}</p>
-            <div className={styles.localMeta}>
-              <span role="status">
-                {item.status === "posting"
-                  ? "전송 중"
-                  : item.status === "submitted"
-                    ? "입력됨 · 대화 확인 대기"
-                    : item.status === "rejected"
-                      ? "전송 거절"
-                      : "전송 여부 미확인 · 대화를 확인하세요"}
-              </span>
-              {item.status !== "posting" ? (
-                <button
-                  type="button"
-                  className={styles.quiet}
-                  onClick={() =>
-                    setPending((current) =>
-                      current.filter((entry) => entry.id !== item.id),
-                    )
-                  }
-                >
-                  닫기
-                </button>
-              ) : null}
-            </div>
-          </div>
-        ))}
+      {pending.some((item) => item.roomId === roomId) ? (
+        <div className={styles.localSends}>
+          {pending
+            .filter((item) => item.roomId === roomId)
+            .map((item) => (
+              <div
+                key={item.id}
+                className={styles.localSend}
+                data-ui="local-send"
+                data-send-state={item.status}
+              >
+                <p className={styles.localBubble}>{item.text}</p>
+                <div className={styles.localMeta}>
+                  <span role="status">
+                    {item.status === "posting"
+                      ? "전송 중"
+                      : item.status === "submitted"
+                        ? "입력됨 · 대화 확인 대기"
+                        : item.status === "rejected"
+                          ? "전송 거절"
+                          : "전송 여부 미확인 · 대화를 확인하세요"}
+                  </span>
+                  {item.status !== "posting" ? (
+                    <button
+                      type="button"
+                      className={styles.quiet}
+                      onClick={() =>
+                        setPending((current) =>
+                          current.filter((entry) => entry.id !== item.id),
+                        )
+                      }
+                    >
+                      닫기
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            ))}
+        </div>
+      ) : null}
       {visibleConfirmation ? (
         <section
           className={styles.confirmation}

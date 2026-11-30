@@ -218,3 +218,10 @@
   color: var(--ink-muted);
   font-size: var(--text-meta);
 }
+
+.localSends {
+  display: grid;
+  gap: var(--space-8);
+  max-height: 24dvh;
+  overflow-y: auto;
+}
