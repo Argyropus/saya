@@ -3,6 +3,7 @@ import {
   type KeyboardEvent,
   memo,
   Suspense,
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -28,9 +29,14 @@ type Confirmation = Readonly<{
   room: string;
   wouldClearDraft: boolean;
 }>;
+type PreparedSend = {
+  fingerprint: ConsentFingerprint;
+  approved: boolean;
+  restoredRevision: number | null;
+};
 type Status =
   | Readonly<{ kind: "idle" }>
-  | Readonly<{ kind: "previewing" }>
+  | Readonly<{ kind: "previewing"; text: string }>
   | Readonly<{ kind: "posting" }>
   | Readonly<{ kind: "error"; message: string }>
   | Readonly<{ kind: "submitted" }>
@@ -120,6 +126,7 @@ export const Composer = memo(function Composer({
   const postAbort = useRef<AbortController | null>(null);
   const activeOperation = useRef<AbortController | null>(null);
   const textPost = useRef<AbortController | null>(null);
+  const prepared = useRef<PreparedSend | null>(null);
   const nextAttempt = useRef(0);
   const [pending, setPending] = useState<readonly LocalSend[]>([]);
   const refreshTimers = useRef<number[]>([]);
@@ -138,6 +145,32 @@ export const Composer = memo(function Composer({
   const visibleConfirmation =
     confirmation?.fingerprint.roomId === roomId ? confirmation : null;
 
+  // A preflight that never dispatched is safe to recover. Do not overwrite
+  // a newer draft: retain the unsent original in the local feedback list.
+  const recoverPrepared = useCallback(
+    (item: PreparedSend) => {
+      const { fingerprint, restoredRevision } = item;
+      const current = state.getDraft(fingerprint.roomId);
+      if (current.text === "") {
+        state.setText(fingerprint.roomId, fingerprint.text);
+        setRevision((value) => value + 1);
+      } else if (current.revision !== restoredRevision) {
+        const id = ++nextAttempt.current;
+        setPending((items) => [
+          ...items.slice(-11),
+          {
+            id,
+            roomId: fingerprint.roomId,
+            text: fingerprint.text,
+            baseline: null,
+            status: "rejected",
+          },
+        ]);
+      }
+    },
+    [state],
+  );
+
   activeRoomId.current = roomId;
   const previousRoomId = useRef(roomId);
 
@@ -146,11 +179,12 @@ export const Composer = memo(function Composer({
     // A consent belongs to the active composition, never a room left behind.
     previousRoomId.current = roomId;
     activeOperation.current = null;
-    state.revokeConsent();
+    if (prepared.current) recoverPrepared(prepared.current);
+    prepared.current = null;
     setConfirmation(null);
     setStaged(null);
     setStatus({ kind: "idle" });
-  }, [roomId, state]);
+  }, [roomId, recoverPrepared]);
 
   useEffect(
     () => () => {
@@ -211,20 +245,28 @@ export const Composer = memo(function Composer({
     selectionStart: number,
     selectionEnd: number,
   ) => {
-    activeOperation.current = null;
+    const item = prepared.current;
+    // Editing a restored warning draft cancels consent. Typing during
+    // preflight or posting belongs to an independent next draft.
+    if (visibleConfirmation && item && item.restoredRevision !== null) {
+      prepared.current = null;
+      activeOperation.current = null;
+      setConfirmation(null);
+    } else if (visibleConfirmation && !item) {
+      setConfirmation(null);
+    }
     state.setText(roomId, text);
     state.setSelection(roomId, selectionStart, selectionEnd);
-    setConfirmation(null);
-    // A write already on its way is not called off by typing: it still holds
-    // the composer until its outcome is drawn, so no second send overlaps it.
     setStatus((current) =>
-      current.kind === "posting" ? current : { kind: "idle" },
+      current.kind === "posting" || current.kind === "previewing"
+        ? current
+        : { kind: "idle" },
     );
     setRevision((value) => value + 1);
   };
 
   const preview = async () => {
-    if (textPost.current) return;
+    if (textPost.current || prepared.current) return;
     const fingerprint = requestFingerprint(roomId, state);
     if (fingerprint.text === "") {
       setStatus({ kind: "error", message: COPY.empty });
@@ -234,8 +276,22 @@ export const Composer = memo(function Composer({
     const controller = new AbortController();
     previewAbort.current = controller;
     activeOperation.current = controller;
+    const item: PreparedSend = {
+      fingerprint,
+      approved: false,
+      restoredRevision: null,
+    };
+    prepared.current = item;
+    state.clear(roomId);
+    setRevision((value) => value + 1);
     setConfirmation(null);
-    setStatus({ kind: "previewing" });
+    setStatus({ kind: "previewing", text: fingerprint.text });
+    const failPreview = (message: string) => {
+      if (prepared.current !== item) return;
+      prepared.current = null;
+      recoverPrepared(item);
+      setStatus({ kind: "error", message });
+    };
     try {
       const outcome = await http.request({
         path: "/send",
@@ -246,26 +302,33 @@ export const Composer = memo(function Composer({
       if (
         activeRoomId.current !== roomId ||
         activeOperation.current !== controller ||
-        outcome.kind === "discarded"
+        prepared.current !== item
       )
         return;
+      if (outcome.kind === "discarded") {
+        failPreview(COPY.network);
+        return;
+      }
       if (outcome.kind === "failure") {
-        setStatus({ kind: "error", message: COPY.refused(outcome.error.code) });
+        failPreview(COPY.refused(outcome.error.code));
         return;
       }
       const result: SendResult = outcome.data;
-      if (!result.dryRun || result.roomId !== roomId) {
-        state.revokeConsent();
-        setStatus({ kind: "error", message: COPY.protocol });
+      if (!result.dryRun || result.submitted || result.roomId !== roomId) {
+        failPreview(COPY.protocol);
         return;
       }
-      if (!state.grantConsent(fingerprint)) return;
+      item.approved = true;
       // Owner's call, 2026-09-30: no confirmation for an ordinary send. The
       // dry run still runs, silently, so a send that would erase what the
       // desktop client is holding as a draft is asked about before it does.
       if (result.wouldClearDraft !== true) {
         await post(fingerprint);
         return;
+      }
+      if (state.getDraft(roomId).text === "") {
+        item.restoredRevision = state.setText(roomId, fingerprint.text).revision;
+        setRevision((value) => value + 1);
       }
       setConfirmation({
         fingerprint,
@@ -280,18 +343,17 @@ export const Composer = memo(function Composer({
         activeOperation.current !== controller
       )
         return;
-      setStatus({
-        kind: "error",
-        message:
-          error instanceof HttpProtocolError ? COPY.protocol : COPY.network,
-      });
+      failPreview(
+        error instanceof HttpProtocolError ? COPY.protocol : COPY.network,
+      );
     }
   };
 
   const confirm = async () => {
     if (
       !visibleConfirmation ||
-      !state.hasConsent(visibleConfirmation.fingerprint)
+      prepared.current?.fingerprint !== visibleConfirmation.fingerprint ||
+      !prepared.current.approved
     ) {
       setConfirmation(null);
       setStatus({ kind: "idle" });
@@ -307,10 +369,17 @@ export const Composer = memo(function Composer({
   /** The real send, for a fingerprint the dry run just granted consent to. */
   async function post(fingerprint: ConsentFingerprint) {
     if (textPost.current) return;
-    if (!state.hasConsent(fingerprint)) {
+    const item = prepared.current;
+    if (!item?.approved || item.fingerprint !== fingerprint) {
       setConfirmation(null);
       setStatus({ kind: "idle" });
       return;
+    }
+    prepared.current = null;
+    const current = state.getDraft(roomId);
+    if (current.revision === item.restoredRevision) {
+      state.clear(roomId);
+      setRevision((value) => value + 1);
     }
     const controller = new AbortController();
     textPost.current = controller;
@@ -323,18 +392,19 @@ export const Composer = memo(function Composer({
       baseline: stores?.getSnapshot(`thread.${roomId}`).order.at(-1) ?? null,
       status: "posting",
     };
-    if (stores) setPending((current) => [...current.slice(-11), attempt]);
+    setPending((current) => [...current.slice(-11), attempt]);
     const mark = (status: LocalSend["status"]) => {
-      if (!stores) return;
       setPending((current) => {
         const next = current.map((item) =>
           item.id === attempt.id ? { ...item, status } : item,
         );
-        return reconcileLocalSends(
-          next,
-          roomId,
-          stores.getSnapshot(`thread.${roomId}`),
-        );
+        return stores
+          ? reconcileLocalSends(
+              next,
+              roomId,
+              stores.getSnapshot(`thread.${roomId}`),
+            )
+          : next;
       });
     };
     setStatus({ kind: "posting" });
@@ -346,11 +416,9 @@ export const Composer = memo(function Composer({
         generationKey: `composer-post:${roomId}`,
         body: sendBody(fingerprint, false),
       });
-      const draftStillMatches = state.hasConsent(fingerprint);
       if (outcome.kind === "discarded") {
         mark("unknown");
         if (activeRoomId.current === roomId) {
-          state.revokeConsent();
           setConfirmation(null);
           setStatus({ kind: "error", message: COPY.network });
         }
@@ -377,7 +445,6 @@ export const Composer = memo(function Composer({
       // A write's outcome is always drawn in its room; only a newer
       // composition's consent is left alone.
       if (!superseded(controller)) {
-        state.revokeConsent();
         setConfirmation(null);
       }
       if (outcome.kind === "failure") {
@@ -399,14 +466,11 @@ export const Composer = memo(function Composer({
         setStatus({ kind: "error", message: COPY.protocol });
         return;
       }
-      if (draftStillMatches) state.clear(roomId);
-      setRevision((value) => value + 1);
       setStatus({ kind: "submitted" });
     } catch (error) {
       mark("unknown");
       if (controller.signal.aborted || activeRoomId.current !== roomId) return;
       if (!superseded(controller)) {
-        state.revokeConsent();
         setConfirmation(null);
       }
       setStatus({
@@ -424,6 +488,7 @@ export const Composer = memo(function Composer({
     const file = staged;
     if (
       textPost.current ||
+      prepared.current ||
       !file ||
       uploadLimit === null ||
       file.size === 0 ||
@@ -475,8 +540,7 @@ export const Composer = memo(function Composer({
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (status.kind === "previewing" || status.kind === "posting") return;
-    if (visibleConfirmation) void confirm();
-    else void preview();
+    if (!visibleConfirmation) void preview();
   };
 
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -487,15 +551,20 @@ export const Composer = memo(function Composer({
     }
     if (decision === "send") {
       event.preventDefault();
-      if (status.kind === "idle" || status.kind === "error") void preview();
+      if (
+        status.kind !== "previewing" &&
+        status.kind !== "posting" &&
+        !visibleConfirmation
+      )
+        void preview();
     }
   };
 
   return (
     <form className={styles.composer} data-ui="composer" onSubmit={submit}>
-      {status.kind === "previewing" && draft.text ? (
+      {status.kind === "previewing" ? (
         <div className={styles.localSend} data-ui="composer-pending-preview">
-          <p className={styles.localBubble}>{draft.text}</p>
+          <p className={styles.localBubble}>{status.text}</p>
           <span className={styles.localMeta}>전송 준비 중</span>
         </div>
       ) : null}
@@ -518,9 +587,25 @@ export const Composer = memo(function Composer({
                       : item.status === "submitted"
                         ? "입력됨 · 대화 확인 대기"
                         : item.status === "rejected"
-                          ? "전송 거절"
+                          ? "전송되지 않음"
                           : "전송 여부 미확인 · 대화를 확인하세요"}
                   </span>
+                  {item.status === "rejected" && draft.text === "" ? (
+                    <button
+                      type="button"
+                      className={styles.quiet}
+                      onClick={() => {
+                        state.setText(roomId, item.text);
+                        setRevision((value) => value + 1);
+                        setPending((items) =>
+                          items.filter((entry) => entry.id !== item.id),
+                        );
+                        inputRef.current?.focus();
+                      }}
+                    >
+                      입력창에 복원
+                    </button>
+                  ) : null}
                   {item.status !== "posting" ? (
                     <button
                       type="button"
@@ -551,6 +636,9 @@ export const Composer = memo(function Composer({
             <span className={styles.label}>{COPY.resolvedRoom}</span>{" "}
             {visibleConfirmation.room}
           </p>
+          <p className={styles.localBubble}>
+            {visibleConfirmation.fingerprint.text}
+          </p>
           <p className={styles.warning}>{COPY.conservative}</p>
           {visibleConfirmation.wouldClearDraft ? (
             <p className={styles.warning} data-ui="composer-clear-warning">
@@ -565,7 +653,8 @@ export const Composer = memo(function Composer({
               // A write already on its way cannot be called back.
               disabled={status.kind === "posting"}
               onClick={() => {
-                state.revokeConsent();
+                if (prepared.current) recoverPrepared(prepared.current);
+                prepared.current = null;
                 setConfirmation(null);
                 setStatus({ kind: "idle" });
                 inputRef.current?.focus();
