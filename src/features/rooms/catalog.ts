@@ -14,51 +14,93 @@ export type CatalogPhase =
   | { kind: "over-capacity" };
 
 /**
- * Loads GET /rooms into the bounded cache: once on mount, again on reload.
- * This is the only request the list ever causes; previews come from bodies
- * observed elsewhere, never from a per-room fetch (G1).
+ * Load the catalog initially and allow quiet refreshes after successful sends.
+ * Background failures leave the last authoritative desktop counts on screen.
  */
 export function useCatalog(
   http: HttpClient,
   cache: BoundedCache,
-): { phase: CatalogPhase; reload: () => void } {
+): { phase: CatalogPhase; reload: () => void; refresh: () => void } {
   const [phase, setPhase] = useState<CatalogPhase>({ kind: "loading" });
   const current = useRef<AbortController | null>(null);
+  const ready = useRef(false);
+  const queued = useRef(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  // Each start abandons the request before it; the transport's generation fence
-  // also discards any earlier /rooms response that is still in flight.
-  const start = useCallback(() => {
-    current.current?.abort();
-    const controller = new AbortController();
-    current.current = controller;
-    setPhase({ kind: "loading" });
-    http.request({ path: "/rooms", signal: controller.signal }).then(
-      (outcome) => {
-        if (outcome.kind === "discarded") return;
-        if (outcome.kind === "failure") {
-          setPhase({ kind: "failed", state: connectionStateFor(outcome) });
-          return;
+  const start = useCallback(
+    function load(quiet = false) {
+      if (quiet && current.current) {
+        queued.current = true;
+        return;
+      }
+      if (quiet && !ready.current) return;
+      current.current?.abort();
+      const controller = new AbortController();
+      current.current = controller;
+      const live = () =>
+        current.current === controller && !controller.signal.aborted;
+      if (!quiet) setPhase({ kind: "loading" });
+      void http.request({ path: "/rooms", signal: controller.signal }).then(
+        (outcome) => {
+          if (!live() || outcome.kind === "discarded") return;
+          if (outcome.kind === "failure") {
+            if (!quiet) {
+              ready.current = false;
+              setPhase({ kind: "failed", state: connectionStateFor(outcome) });
+            }
+            return;
+          }
+          if (cache.setCatalog(outcome.data.rooms)) {
+            ready.current = true;
+            if (!quiet) setPhase({ kind: "ready" });
+          } else if (!quiet) {
+            ready.current = false;
+            setPhase({ kind: "over-capacity" });
+          }
+        },
+        (error: unknown) => {
+          if (!live() || quiet) return;
+          ready.current = false;
+          setPhase({
+            kind: "unreachable",
+            reason: error instanceof HttpProtocolError ? "protocol" : "network",
+          });
+        },
+      ).finally(() => {
+        if (!live()) return;
+        current.current = null;
+        if (queued.current) {
+          queued.current = false;
+          load(true);
         }
-        setPhase(
-          cache.setCatalog(outcome.data.rooms)
-            ? { kind: "ready" }
-            : { kind: "over-capacity" },
-        );
-      },
-      (error: unknown) => {
-        if (controller.signal.aborted) return;
-        setPhase({
-          kind: "unreachable",
-          reason: error instanceof HttpProtocolError ? "protocol" : "network",
-        });
-      },
-    );
-  }, [http, cache]);
+      });
+    },
+    [http, cache],
+  );
 
-  useEffect(() => {
-    start();
-    return () => current.current?.abort();
+  // Let the desktop commit its updated unread counter, and coalesce bursts
+  // of local sends. A request in flight gets at most one trailing refresh.
+  const refresh = useCallback(() => {
+    if (timer.current !== undefined) return;
+    timer.current = setTimeout(() => {
+      timer.current = undefined;
+      start(true);
+    }, 500);
   }, [start]);
 
-  return { phase, reload: start };
+  const reload = useCallback(() => start(false), [start]);
+
+  useEffect(() => {
+    reload();
+    return () => {
+      clearTimeout(timer.current);
+      timer.current = undefined;
+      queued.current = false;
+      ready.current = false;
+      current.current?.abort();
+      current.current = null;
+    };
+  }, [reload]);
+
+  return { phase, reload, refresh };
 }

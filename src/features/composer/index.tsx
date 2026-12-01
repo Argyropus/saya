@@ -111,12 +111,14 @@ export const Composer = memo(function Composer({
   stores,
   windows,
   onSendStarted,
+  onSendSubmitted,
 }: {
   http: HttpClient;
   roomId: string;
   stores?: ClientStores;
   windows?: ContextWindows;
   onSendStarted?: () => void;
+  onSendSubmitted?: () => void;
 }) {
   const state = useRef(new ComposerState()).current;
   const ime = useRef(new ImeEnterGuard()).current;
@@ -437,6 +439,7 @@ export const Composer = memo(function Composer({
         outcome.data.roomId === roomId
       ) {
         mark("submitted");
+        onSendSubmitted?.();
         refreshAfterSend(attempt);
       } else {
         mark("unknown");
@@ -522,7 +525,10 @@ export const Composer = memo(function Composer({
         return;
       }
       setStaged(null);
-      if (outcome.data.submitted) refreshAfterSend();
+      if (outcome.data.submitted) {
+        onSendSubmitted?.();
+        refreshAfterSend();
+      }
       setStatus(
         outcome.data.submitted
           ? { kind: "fileSubmitted" }

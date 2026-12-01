@@ -213,6 +213,7 @@ function RoomOutlet({
   history,
   roomId,
   backHref,
+  refreshCatalog,
 }: {
   stores: ClientStores;
   windows: ContextWindows;
@@ -221,6 +222,7 @@ function RoomOutlet({
   roomId: string;
   /** The list this room was opened from, for the mobile way back. */
   backHref: string;
+  refreshCatalog: () => void;
 }) {
   const snapshot = useSlice(stores, `room.${roomId}`);
   const subtitle = roomSubtitle(snapshot?.room);
@@ -294,6 +296,7 @@ function RoomOutlet({
             stores={stores}
             windows={windows}
             onSendStarted={onSendStarted}
+            onSendSubmitted={refreshCatalog}
           />
         </div>
         {info ? (
@@ -392,7 +395,7 @@ export function App({ session }: { session?: Session }) {
   useAgentTools(agent, tools);
   const onTheme = useAppliedTheme();
   const route = useRoute();
-  const { phase, reload } = useCatalog(own.http, own.cache);
+  const { phase, reload, refresh } = useCatalog(own.http, own.cache);
   const adapterState = useAdapterTabs();
   const adapters = adapterState.tabs;
   const kakaoVisible = phase.kind === "loading" || phase.kind === "ready";
@@ -634,6 +637,7 @@ export function App({ session }: { session?: Session }) {
             history={own.history}
             roomId={route.roomId}
             backHref={back}
+            refreshCatalog={refresh}
           />
         ) : route.kind === "adapter-room" ? (
           <Suspense fallback={null}>
