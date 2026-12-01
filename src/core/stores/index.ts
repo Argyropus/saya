@@ -1,5 +1,6 @@
 import type { components } from "../../contract/decoded";
 import { compareDecimalIds } from "../ids";
+import type { ReadStateRoom } from "../readState";
 import { type Immutable, immutable, SliceStore } from "./slices";
 
 export type Room = components["schemas"]["Room"];
@@ -44,6 +45,7 @@ export interface StoreSlices {
   "rooms.order": readonly string[];
   send: SendSnapshot;
   [key: `room.${string}`]: RoomSnapshot | undefined;
+  [key: `readState.${string}`]: ReadStateRoom | undefined;
   [key: `thread.${string}`]: ThreadSnapshot;
   [key: `order.${string}`]: readonly string[];
   [key: `pending.${string}`]: readonly PendingSend[];
@@ -105,7 +107,10 @@ export class ClientStores {
     this.batch(() => {
       const ids = new Set(rooms.map((room) => room.id));
       for (const id of this.getSnapshot("rooms.order")) {
-        if (!ids.has(id)) this.slices.publish(`room.${id}`, undefined);
+        if (!ids.has(id)) {
+          this.slices.publish(`room.${id}`, undefined);
+          this.slices.publish(`readState.${id}`, undefined);
+        }
       }
       for (const room of rooms) {
         const previous = this.getSnapshot(`room.${room.id}`);
@@ -116,6 +121,28 @@ export class ClientStores {
         });
       }
       this.slices.publish("rooms.order", [...ids]);
+    });
+  }
+
+  /** Read-only fork extension: publish receipt and sidebar counts together. */
+  setReadStates(rooms: readonly ReadStateRoom[]): void {
+    const byRoom = new Map(rooms.map((room) => [room.roomId, room]));
+    this.batch(() => {
+      for (const id of this.getSnapshot("rooms.order")) {
+        const state = byRoom.get(id);
+        const previous = this.getSnapshot(`room.${id}`);
+        this.slices.publish(`readState.${id}`, state);
+        if (
+          previous &&
+          state?.unread != null &&
+          previous.room.unread !== state.unread
+        ) {
+          this.slices.publish(`room.${id}`, {
+            ...previous,
+            room: { ...previous.room, unread: state.unread },
+          });
+        }
+      }
     });
   }
 

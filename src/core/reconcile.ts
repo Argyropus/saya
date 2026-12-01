@@ -385,6 +385,7 @@ export class Reconciler implements ContextTransport {
         this.previousCursorRooms = named;
         break;
       }
+      case "read_state":
       case "ping":
       case "error":
         break;

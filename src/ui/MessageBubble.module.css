@@ -125,6 +125,12 @@
   font-variant-numeric: tabular-nums;
 }
 
+.unreadReceipt {
+  color: color-mix(in srgb, #d4a300 65%, var(--ink));
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
 /* 수정됨 reads as part of the stamp; where it opens the history it is a text control. */
 .edited {
   padding: 0;

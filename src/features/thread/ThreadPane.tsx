@@ -15,6 +15,7 @@ import {
   describeWindow,
   WINDOW_CEILING,
 } from "../../core/context";
+import { unreadForMessage } from "../../core/readState";
 import type { ClientStores } from "../../core/stores";
 import { Cat, COPY, CoverageLine, cx, MessageBubble } from "../../ui";
 import { connectionStateFor } from "../connection";
@@ -110,6 +111,7 @@ const MessageRow = memo(function MessageRow({
   highlighted: boolean;
 }) {
   const message = useSlice(stores, `message.${roomId}.${id}`);
+  const readState = useSlice(stores, `readState.${roomId}`);
   const jump = useCallback(() => onJump(id), [onJump, id]);
   const jumpable = isJumpable(message?.replyTo);
   // An id that is never a message key reads as absent, so the first turn has no previous.
@@ -143,6 +145,7 @@ const MessageRow = memo(function MessageRow({
         // The store's rows are deep-frozen; the bubble only reads them.
         <MessageBubble
           message={message as Message}
+          unreadCount={unreadForMessage(message, readState)}
           now={now}
           continued={!run.first}
           last={run.last}

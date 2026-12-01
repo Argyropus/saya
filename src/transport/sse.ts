@@ -14,7 +14,10 @@ type ErrorDetail = components["schemas"]["ErrorEnvelope"]["error"];
 export type SseEvent = {
   [Name in SseEventName]: { type: Name; data: SsePayloads[Name] };
 }[SseEventName];
-export type SseRecord = SseEvent | { type: "discarded-frame"; bytes: number };
+export type SseRecord =
+  | SseEvent
+  | { type: "read_state"; data: { ok: true } }
+  | { type: "discarded-frame"; bytes: number };
 /** Diagnostics deliberately contain neither wire names nor raw payloads. */
 export type SseDiagnostic =
   | { type: "unknown-event" }
@@ -172,6 +175,23 @@ export class SseParser {
   }
 
   private dispatch() {
+    // Optional, opt-in fork extension; never advances a message cursor.
+    if (this.event === "read_state") {
+      try {
+        const payload: unknown = JSON.parse(this.data.join("\n"));
+        if (
+          payload &&
+          typeof payload === "object" &&
+          "ok" in payload &&
+          payload.ok === true
+        ) {
+          this.handlers.onEvent({ type: "read_state", data: { ok: true } });
+        }
+      } catch {
+        // Invalid optional notifications cannot break the message stream.
+      }
+      return;
+    }
     if (!Object.hasOwn(sseValidators, this.event)) {
       this.handlers.onDiagnostic?.({ type: "unknown-event" });
       return;

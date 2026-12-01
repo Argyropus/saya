@@ -16,6 +16,7 @@ import { browserPlatform } from "../coordination/platform";
 import { BoundedCache } from "../core/cache";
 import { ContextWindows } from "../core/context";
 import { Reconciler } from "../core/reconcile";
+import { ReadStateSync } from "../core/readState";
 import type { ClientStores, Immutable } from "../core/stores";
 import {
   AgentActivity,
@@ -73,6 +74,7 @@ export type Session = {
   windows: ContextWindows;
   /** Orders `/context` replies against live `/stream` records for the same room. */
   reconciler: Reconciler;
+  readState: ReadStateSync;
   /** A room's newest-1000 window, shared by the features that look back further than the wall. */
   history: HistorySource;
   /**
@@ -90,12 +92,18 @@ export function createSession(showCovered = false): Session {
   // a newer row the stream already delivered.
   const reconciler = new Reconciler(cache, { http });
   const windows = new ContextWindows(reconciler, cache);
+  const readState = new ReadStateSync((rooms) => cache.stores.setReadStates(rooms));
   const createCoordinator = () =>
     new Coordinator({
       platform: browserPlatform(),
       apply(records) {
         const refill = new Set<string>();
         for (const { event } of records) {
+          if (event.type === "read_state") {
+            readState.refresh();
+            continue;
+          }
+          if (event.type === "ready") readState.refresh();
           reconciler.accept(
             event.type === "oversize-gap"
               ? // A record the ring could not carry is a discarded frame by any
@@ -121,7 +129,7 @@ export function createSession(showCovered = false): Session {
       },
       // Resume by cursor, never Last-Event-ID: one `since=roomId:logId` per room.
       query() {
-        const params = new URLSearchParams();
+        const params = new URLSearchParams({ readState: "1" });
         for (const [roomId, logId] of Object.entries(
           reconciler.resume().cursor,
         ))
@@ -135,6 +143,7 @@ export function createSession(showCovered = false): Session {
     stores: cache.stores,
     windows,
     reconciler,
+    readState,
     history: new HistorySource(http),
     createCoordinator,
   };
@@ -396,6 +405,10 @@ export function App({ session }: { session?: Session }) {
   const onTheme = useAppliedTheme();
   const route = useRoute();
   const { phase, reload, refresh } = useCatalog(own.http, own.cache);
+  useEffect(() => {
+    if (phase.kind !== "ready") return;
+    return own.readState.start();
+  }, [own, phase.kind]);
   const adapterState = useAdapterTabs();
   const adapters = adapterState.tabs;
   const kakaoVisible = phase.kind === "loading" || phase.kind === "ready";

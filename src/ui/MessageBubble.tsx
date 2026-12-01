@@ -52,6 +52,8 @@ function isMediaPlaceholder(
 export interface MessageBubbleProps {
   message: Message;
   now: Date;
+  /** Last persisted unread count; absent when the roster is not reliable. */
+  unreadCount?: number | undefined;
   /**
    * Present only for a pending item on the ground. 보냈습니다 is never a
    * request status: it belongs to a fromMe row that was actually read back.
@@ -115,6 +117,7 @@ function Reactions({
 export function MessageBubble({
   message,
   now,
+  unreadCount,
   state,
   actions,
   onRevisions,
@@ -230,6 +233,16 @@ export function MessageBubble({
             </div>
             {/* The stamp sits outside the bubble at its foot, as in the messenger arrangement. */}
             <span className={styles.stamp}>
+              {!state && unreadCount !== undefined && unreadCount > 0 ? (
+                <span
+                  className={styles.unreadReceipt}
+                  data-ui="message-unread"
+                  aria-label={`안 읽은 사람 ${unreadCount}명`}
+                  title="PC 카카오톡에 마지막으로 저장된 읽음 상태"
+                >
+                  {unreadCount}
+                </span>
+              ) : null}
               {message.edited ? (
                 onRevisions ? (
                   <button
